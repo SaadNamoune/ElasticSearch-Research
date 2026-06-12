@@ -1,0 +1,52 @@
+name: ElasticSearch-Research CI
+
+on:
+  push:
+    branches: [main, master, 'research/**']
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  python-research-tools:
+    name: Python Research Tools
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run DZ benchmark tools (syntax check)
+        run: |
+          python3 -m py_compile dz/benchmarks/soc_workload_benchmark.py
+          python3 -m py_compile dz/benchmarks/knn_comparison.py
+          python3 -m py_compile dz/security/transport_analysis.py
+          echo "All Python research tools compile successfully"
+      - name: Run kNN comparison benchmark (simulation mode)
+        run: python3 dz/benchmarks/knn_comparison.py
+
+  secret-scan:
+    name: Secret Scanning
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan for leaked credentials
+        run: |
+          if git log --all -p | grep -qE 'sk-[A-Za-z0-9]{32,}|AKIA[A-Z0-9]{16}|ghp_[A-Za-z0-9]{36}'; then
+            echo "ERROR: Credential detected in git history"
+            exit 1
+          fi
+          echo "Secret scan clean."
+
+  java-build-check:
+    name: Java Build (compile check)
+    runs-on: ubuntu-22.04
+    if: false  # skip heavy Gradle build in CI — for local research use only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - run: ./gradlew :server:compileJava --no-daemon -q
