@@ -1,0 +1,513 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.azure;
+
+import com.azure.core.credential.TokenCredential;
+import com.azure.identity.ClientAssertionCredentialBuilder;
+import com.azure.storage.blob.BlobAsyncClient;
+import com.azure.storage.blob.BlobClient;
+import com.azure.storage.blob.BlobContainerClient;
+import com.azure.storage.blob.BlobServiceAsyncClient;
+import com.azure.storage.blob.BlobServiceClient;
+import com.azure.storage.blob.BlobServiceClientBuilder;
+import com.azure.storage.blob.models.BlobItem;
+import com.azure.storage.blob.models.BlobRange;
+import com.azure.storage.blob.models.BlobStorageException;
+import com.azure.storage.blob.models.ListBlobsOptions;
+import com.azure.storage.common.StorageSharedKeyCredential;
+
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.workloadidentity.spi.WorkloadIdentityIssuerClient;
+import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
+import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.NoSuchElementException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+
+/**
+ * StorageProvider implementation for Azure Blob Storage.
+ * <p>
+ * Supports the {@code wasbs://} and {@code wasb://} URI schemes in two equivalent forms:
+ * <ul>
+ *   <li><b>Path-style</b>: {@code wasbs://<account>.blob.core.windows.net/<container>/<blob>}
+ *       — host carries the account; the first path segment is the container.</li>
+ *   <li><b>Hadoop/Spark form</b>: {@code wasbs://<container>@<account>.blob.core.windows.net/<blob>}
+ *       — userInfo carries the container; the path is the blob name. This is the canonical
+ *       form documented at https://hadoop.apache.org/docs/stable/hadoop-azure/index.html
+ *       and emitted by Azure Open Datasets.</li>
+ * </ul>
+ * In both forms the account name is extracted as the first dot-segment of the host.
+ * <p>
+ * Maintains both a sync {@link BlobServiceClient} and an async {@link BlobServiceAsyncClient},
+ * built from the same {@link BlobServiceClientBuilder} (same pattern as {@code repository-azure}'s
+ * {@code AzureClientProvider}). Both clients share credentials, endpoint, and HTTP pipeline config.
+ * <ul>
+ *   <li><b>Sync client</b> — used for streaming reads ({@code openInputStream} returns a live
+ *       {@code InputStream}), metadata ({@code getProperties}), existence checks, and listing.
+ *       These are inherently blocking or return streaming results.</li>
+ *   <li><b>Async client</b> — used for {@code readBytesAsync} range reads in
+ *       {@link AzureStorageObject} via {@code BlobAsyncClient.downloadWithResponse}. Reactor
+ *       Netty handles concurrent range reads without blocking a thread per request.</li>
+ * </ul>
+ * <p>
+ * The async dependencies ({@code azure-core-http-netty}, Reactor Netty, Netty) are already
+ * bundled in this plugin's classloader. Versions are aligned with {@code repository-azure}.
+ * <p>
+ * Authentication must be provided explicitly via connection string, account+key, SAS token, workload
+ * identity federation ({@code tenant_id} + {@code client_id} + {@code jwt_audience}), or {@code auth=none}
+ * for public containers. The node's ambient credentials (DefaultAzureCredential) are never used: a data
+ * source must carry its own credentials, since the node may run in a different cloud than the container it
+ * targets.
+ */
+public final class AzureStorageProvider implements StorageProvider {
+
+    private record Clients(BlobServiceClient sync, BlobServiceAsyncClient async) {}
+
+    private volatile Clients clients;
+    private final AzureConfiguration config;
+
+    /**
+     * Data-source pool used by the keyless-auth credential (see {@link #buildClientAssertionCredential}). Non-null
+     * only on keyless code paths.
+     */
+    private final ExecutorService executor;
+
+    public AzureStorageProvider(AzureConfiguration config, ExecutorService executor) {
+        this.config = config;
+        this.executor = executor;
+        if (config != null && (config.hasCredentials() || config.hasKeylessAuth() || config.isAnonymous())) {
+            BlobServiceClientBuilder builder = configureBlobServiceClientBuilder(config, null, executor);
+            this.clients = new Clients(builder.buildClient(), builder.buildAsyncClient());
+        }
+    }
+
+    private Clients clients(String accountFromPath) {
+        Clients c = clients;
+        if (c != null) {
+            return c;
+        }
+        synchronized (this) {
+            if (clients == null) {
+                BlobServiceClientBuilder builder = configureBlobServiceClientBuilder(config, accountFromPath, executor);
+                clients = new Clients(builder.buildClient(), builder.buildAsyncClient());
+            }
+        }
+        return clients;
+    }
+
+    private static BlobServiceClientBuilder configureBlobServiceClientBuilder(
+        AzureConfiguration config,
+        String accountFromPath,
+        ExecutorService executor
+    ) {
+        BlobServiceClientBuilder builder = new BlobServiceClientBuilder();
+
+        if (config != null && config.isAnonymous()) {
+            String account = accountFromPath;
+            if (account == null && config.account() != null) {
+                account = config.account();
+            }
+            if (config.endpoint() != null && config.endpoint().isEmpty() == false) {
+                builder.endpoint(config.endpoint());
+            } else if (account != null) {
+                builder.endpoint("https://" + account + ".blob.core.windows.net");
+            } else {
+                throw new IllegalStateException(
+                    "Anonymous Azure access requires an endpoint or account from the path "
+                        + "(wasbs://account.blob.core.windows.net/...) or WITH (endpoint = '...')"
+                );
+            }
+        } else if (config != null && config.hasCredentials()) {
+            if (Strings.hasText(config.connectionString())) {
+                builder.connectionString(config.connectionString());
+                if (config.endpoint() != null && config.endpoint().isEmpty() == false) {
+                    builder.endpoint(config.endpoint());
+                }
+            } else if (Strings.hasText(config.account()) && Strings.hasText(config.key())) {
+                StorageSharedKeyCredential credential = new StorageSharedKeyCredential(config.account(), config.key());
+                String endpoint = config.endpoint();
+                if (endpoint == null || endpoint.isEmpty()) {
+                    endpoint = "https://" + config.account() + ".blob.core.windows.net";
+                }
+                builder.endpoint(endpoint).credential(credential);
+            } else if (Strings.hasText(config.sasToken()) && Strings.hasText(config.account())) {
+                String endpoint = config.endpoint();
+                if (endpoint == null || endpoint.isEmpty()) {
+                    endpoint = "https://" + config.account() + ".blob.core.windows.net";
+                }
+                builder.endpoint(endpoint).sasToken(config.sasToken());
+            } else {
+                throw new IllegalStateException("Azure credentials require connection_string, (account + key), or (account + sas_token)");
+            }
+        } else if (config != null && config.hasKeylessAuth()) {
+            String account = accountFromPath;
+            if (account == null && config.account() != null) {
+                account = config.account();
+            }
+            String endpoint = config.endpoint();
+            if (endpoint == null || endpoint.isEmpty()) {
+                if (account == null) {
+                    throw new IllegalStateException(
+                        "Azure keyless authentication requires an account from the path "
+                            + "(wasbs://account.blob.core.windows.net/...) or WITH (account = '...')"
+                    );
+                }
+                endpoint = "https://" + account + ".blob.core.windows.net";
+            }
+            builder.endpoint(endpoint).credential(buildClientAssertionCredential(config, executor));
+        } else {
+            // No ambient fallback: the node may run in a different cloud than the container it targets.
+            throw new IllegalArgumentException(
+                "Azure data source requires credentials: provide WITH (connection_string = '...'), "
+                    + "WITH (account = '...', key = '...'), WITH (account = '...', sas_token = '...'), "
+                    + "configure keyless authentication settings, or WITH (auth = 'none') for public containers"
+            );
+        }
+
+        return builder;
+    }
+
+    /**
+     * Builds a {@link FederatedAssertionCredential} for keyless authentication: it presents a workload-identity JWT,
+     * minted by the node's {@link WorkloadIdentityIssuerClient}, as the client assertion in the Azure AD
+     * {@code client_credentials} grant. See {@link FederatedAssertionCredential} for how the asynchronous assertion
+     * is bridged to the credential's synchronous supplier.
+     *
+     * <p>{@code executor} is pinned as MSAL's {@code executorService} so the token exchange completes on the
+     * data-source pool rather than {@code ForkJoinPool.commonPool}; it is required.
+     */
+    static TokenCredential buildClientAssertionCredential(AzureConfiguration config, ExecutorService executor) {
+        WorkloadIdentityIssuerClient issuerClient = WorkloadIdentityRegistry.getSharedIssuerClient();
+        if (issuerClient.isEnabled() == false) {
+            throw new IllegalStateException(
+                "Azure keyless authentication requires the workload-identity feature to be enabled on this node"
+            );
+        }
+        if (executor == null) {
+            // The keyless path always runs with the injected data-source executor; a null pool would let MSAL fall
+            // back to ForkJoinPool.commonPool, which we deliberately keep token acquisition off of.
+            throw new IllegalStateException("Azure keyless authentication requires a non-null executor for token acquisition");
+        }
+        String jwtAudience = config.jwtAudience();
+        // The synchronous clientAssertion supplier the delegate reads is wired by FederatedAssertionCredential itself;
+        // we only configure the identity and the MSAL executor here.
+        ClientAssertionCredentialBuilder delegateBuilder = new ClientAssertionCredentialBuilder().tenantId(config.tenantId())
+            .clientId(config.clientId())
+            .executorService(executor);
+        return new FederatedAssertionCredential(delegateBuilder, () -> issueAssertionAsync(issuerClient, jwtAudience));
+    }
+
+    /**
+     * Bridges the asynchronous {@link WorkloadIdentityIssuerClient#issueToken} listener API to the
+     * {@link CompletableFuture} that {@link FederatedAssertionCredential} resolves.
+     */
+    static CompletableFuture<String> issueAssertionAsync(WorkloadIdentityIssuerClient issuerClient, String jwtAudience) {
+        CompletableFuture<String> assertion = new CompletableFuture<>();
+        issuerClient.issueToken(
+            new WorkloadIdentityIssuerClient.IssueTokenRequest(jwtAudience),
+            ActionListener.wrap(response -> assertion.complete(response.token()), assertion::completeExceptionally)
+        );
+        return assertion;
+    }
+
+    @Override
+    public StorageObject newObject(StoragePath path) {
+        validateAzureScheme(path);
+        ParsedPath parsed = parsePath(path);
+        String account = extractAccountFromHost(parsed.host);
+        Clients c = clients(account);
+        BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
+        BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
+        return new AzureStorageObject(blobClient, blobAsyncClient, parsed.container, parsed.blobName, path);
+    }
+
+    @Override
+    public StorageObject newObject(StoragePath path, long length) {
+        validateAzureScheme(path);
+        ParsedPath parsed = parsePath(path);
+        String account = extractAccountFromHost(parsed.host);
+        Clients c = clients(account);
+        BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
+        BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
+        return new AzureStorageObject(blobClient, blobAsyncClient, parsed.container, parsed.blobName, path, length);
+    }
+
+    @Override
+    public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+        validateAzureScheme(path);
+        ParsedPath parsed = parsePath(path);
+        String account = extractAccountFromHost(parsed.host);
+        Clients c = clients(account);
+        BlobClient blobClient = c.sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
+        BlobAsyncClient blobAsyncClient = resolveAsyncClient(c, parsed);
+        return new AzureStorageObject(blobClient, blobAsyncClient, parsed.container, parsed.blobName, path, length, lastModified);
+    }
+
+    private static BlobAsyncClient resolveAsyncClient(Clients c, ParsedPath parsed) {
+        BlobServiceAsyncClient async = c.async();
+        if (async == null) {
+            return null;
+        }
+        return async.getBlobContainerAsyncClient(parsed.container).getBlobAsyncClient(parsed.blobName);
+    }
+
+    @Override
+    public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
+        validateAzureScheme(prefix);
+        ParsedPath parsed = parsePathForListing(prefix);
+        String account = extractAccountFromHost(parsed.host);
+        BlobContainerClient containerClient = clients(account).sync().getBlobContainerClient(parsed.container);
+        ListBlobsOptions options = new ListBlobsOptions().setPrefix(parsed.blobName);
+        Iterable<BlobItem> blobItems = recursive
+            ? containerClient.listBlobs(options, null)
+            : containerClient.listBlobsByHierarchy("/", options, null);
+        return new AzureStorageIterator(blobItems, prefix, parsed.container);
+    }
+
+    @Override
+    public boolean exists(StoragePath path) throws IOException {
+        validateAzureScheme(path);
+        ParsedPath parsed = parsePath(path);
+        String account = extractAccountFromHost(parsed.host);
+        BlobClient blobClient = clients(account).sync().getBlobContainerClient(parsed.container).getBlobClient(parsed.blobName);
+        try {
+            return blobClient.exists();
+        } catch (Exception e) {
+            if (e instanceof BlobStorageException bse && bse.getStatusCode() == 403) {
+                return existsViaRangeGet(blobClient, path);
+            }
+            throw new IOException("Failed to check existence of " + path + credentialHint(), e);
+        }
+    }
+
+    private boolean existsViaRangeGet(BlobClient blobClient, StoragePath path) throws IOException {
+        try (var stream = blobClient.openInputStream(new BlobRange(0, 1L), null)) {
+            return true;
+        } catch (Exception e) {
+            if (e instanceof BlobStorageException bse && bse.getStatusCode() == 404) {
+                return false;
+            }
+            throw new IOException("Failed to check existence of " + path + " (properties denied, range GET also failed)", e);
+        }
+    }
+
+    private String credentialHint() {
+        if (config == null || (config.isAnonymous() == false && config.hasCredentials() == false && config.hasKeylessAuth() == false)) {
+            return ". If accessing a public container, use WITH (auth = 'none'). "
+                + "Otherwise, provide credentials via WITH (account = '...', key = '...'), configure keyless "
+                + "authentication settings, or set Azure environment variables";
+        }
+        return "";
+    }
+
+    @Override
+    public List<String> supportedSchemes() {
+        return List.of("wasbs", "wasb");
+    }
+
+    @Override
+    public void close() throws IOException {
+        Clients c = clients;
+        clients = null;
+        if (c != null) {
+            try {
+                closeHttpClient(c.sync().getHttpPipeline().getHttpClient());
+            } catch (Exception e) {
+                throw new IOException("Failed to close Azure BlobServiceClient", e);
+            } finally {
+                if (c.async() != null) {
+                    try {
+                        closeHttpClient(c.async().getHttpPipeline().getHttpClient());
+                    } catch (Exception e) {
+                        throw new IOException("Failed to close Azure BlobServiceAsyncClient", e);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Close the underlying HttpClient if it implements AutoCloseable.
+     * BlobServiceClient does not implement Closeable; the default NettyAsyncHttpClient
+     * does not either, so this is typically a no-op. We attempt close when possible so
+     * that custom HttpClient implementations or future SDK versions that support close
+     * will be properly cleaned up. For full resource cleanup (like repository-azure),
+     * the client would need to be built with a custom ConnectionProvider.
+     */
+    private static void closeHttpClient(com.azure.core.http.HttpClient httpClient) throws Exception {
+        if (httpClient instanceof AutoCloseable closeable) {
+            closeable.close();
+        }
+    }
+
+    private static void validateAzureScheme(StoragePath path) {
+        String scheme = path.scheme().toLowerCase(Locale.ROOT);
+        if (scheme.equals("wasbs") == false && scheme.equals("wasb") == false) {
+            throw new IllegalArgumentException("AzureStorageProvider only supports wasbs:// and wasb:// schemes, got: " + scheme);
+        }
+    }
+
+    private static String extractAccountFromHost(String host) {
+        if (host == null || host.isEmpty()) {
+            throw new IllegalArgumentException("Invalid Azure host: " + host);
+        }
+        int dot = host.indexOf('.');
+        return dot > 0 ? host.substring(0, dot) : host;
+    }
+
+    /**
+     * Parse path for object access. Accepts two equivalent forms:
+     * <ul>
+     *   <li>Path-style {@code wasbs://account.blob.core.windows.net/container/blob} — host is
+     *       {@code account.blob.core.windows.net}, container is the first path segment.</li>
+     *   <li>Hadoop form {@code wasbs://container@account.blob.core.windows.net/blob} — userInfo
+     *       carries the container; the entire path is the blob name.</li>
+     * </ul>
+     */
+    static ParsedPath parsePath(StoragePath path) {
+        String host = path.host();
+        String pathStr = path.path();
+        if (pathStr.startsWith(StoragePath.PATH_SEPARATOR)) {
+            pathStr = pathStr.substring(1);
+        }
+        String userInfo = path.userInfo();
+        if (userInfo != null) {
+            // Hadoop form: container is in userInfo, blob name is the entire path (may be empty for root listing).
+            return new ParsedPath(host, userInfo, pathStr);
+        }
+        if (pathStr.isEmpty()) {
+            throw new IllegalArgumentException("Invalid Azure path: container and blob name required: " + path);
+        }
+        int firstSlash = pathStr.indexOf(StoragePath.PATH_SEPARATOR);
+        String container;
+        String blobName;
+        if (firstSlash < 0) {
+            container = pathStr;
+            blobName = "";
+        } else {
+            container = pathStr.substring(0, firstSlash);
+            blobName = pathStr.substring(firstSlash + 1);
+        }
+        if (container.isEmpty()) {
+            throw new IllegalArgumentException("Invalid Azure path: container is required: " + path);
+        }
+        return new ParsedPath(host, container, blobName);
+    }
+
+    /**
+     * Parse path for listing: prefix may end with / or a glob pattern.
+     */
+    private static ParsedPath parsePathForListing(StoragePath path) {
+        ParsedPath parsed = parsePath(path);
+        String prefix = parsed.blobName;
+        if (prefix.isEmpty() == false && prefix.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+            prefix += StoragePath.PATH_SEPARATOR;
+        }
+        return new ParsedPath(parsed.host, parsed.container, prefix);
+    }
+
+    record ParsedPath(String host, String container, String blobName) {}
+
+    // Package-private (rather than private) so AzureStorageProviderTests can construct one
+    // directly from a synthetic Iterable<BlobItem> and verify URI-form preservation without
+    // standing up a real BlobServiceClient.
+    static final class AzureStorageIterator implements StorageIterator {
+        private final Iterable<BlobItem> blobItems;
+        private final StoragePath basePath;
+        private final String container;
+        private final String scheme;
+        private final String userInfo;
+
+        private Iterator<BlobItem> iterator;
+        private BlobItem current;
+
+        AzureStorageIterator(Iterable<BlobItem> blobItems, StoragePath basePath, String container) {
+            this.blobItems = blobItems;
+            this.basePath = basePath;
+            this.container = container;
+            this.scheme = basePath.scheme();
+            this.userInfo = basePath.userInfo();
+        }
+
+        @Override
+        public boolean hasNext() {
+            try {
+                if (iterator == null) {
+                    iterator = blobItems.iterator();
+                }
+                if (current != null) {
+                    return true;
+                }
+                while (iterator.hasNext()) {
+                    BlobItem item = iterator.next();
+                    if (Boolean.TRUE.equals(item.isPrefix())) {
+                        continue;
+                    }
+                    String name = item.getName();
+                    if (name != null && name.endsWith(StoragePath.PATH_SEPARATOR) == false) {
+                        current = item;
+                        return true;
+                    }
+                }
+                return false;
+            } catch (Exception e) {
+                String msg = (e instanceof BlobStorageException bse && bse.getStatusCode() == 403)
+                    ? "Access denied listing blobs in container ["
+                        + container
+                        + "]. "
+                        + "Verify that the configured credentials have listing permission on this container, "
+                        + "or use exact file paths instead of glob patterns."
+                    : "Failed to list blobs in container [" + container + "]";
+                throw new RuntimeException(msg, e);
+            }
+        }
+
+        @Override
+        public StorageEntry next() {
+            if (hasNext() == false) {
+                throw new NoSuchElementException();
+            }
+            BlobItem item = current;
+            current = null;
+            // Preserve the input URI form: Hadoop form (container@host) emits
+            // scheme://container@host/blob; path-style emits scheme://host/container/blob.
+            String name = item.getName();
+            StringBuilder fullPath = new StringBuilder().append(scheme).append(StoragePath.SCHEME_SEPARATOR);
+            if (userInfo != null) {
+                fullPath.append(userInfo).append('@').append(basePath.host()).append(StoragePath.PATH_SEPARATOR);
+            } else {
+                fullPath.append(basePath.host()).append(StoragePath.PATH_SEPARATOR).append(container).append(StoragePath.PATH_SEPARATOR);
+            }
+            fullPath.append(name);
+            StoragePath objectPath = StoragePath.of(fullPath.toString());
+            Instant lastModified = item.getProperties() != null && item.getProperties().getLastModified() != null
+                ? item.getProperties().getLastModified().toInstant()
+                : null;
+            long size = item.getProperties() != null && item.getProperties().getContentLength() != null
+                ? item.getProperties().getContentLength()
+                : 0L;
+            return new StorageEntry(objectPath, size, lastModified);
+        }
+
+        @Override
+        public void close() throws IOException {
+            // No resources to close
+        }
+    }
+}
